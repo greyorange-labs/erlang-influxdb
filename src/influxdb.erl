@@ -7,6 +7,10 @@
     get_batch_processing_fun/0
 ]).
 
+-ifdef(TEST).
+-export([group_batch_by_database/1]).
+-endif.
+
 -export_type([config/0, time_unit/0, query/0, query_parameters/0, point/0]).
 
 -type config() :: influxdb_config:config().
@@ -211,56 +215,97 @@ write_async(Config, Measurements, Options) ->
 
 get_batch_processing_fun() ->
     fun(Batch) ->
-        {Config, _Measurement, Options} = hd(Batch),
-        #{
-            host := Host,
-            port := Port,
-            username := Username,
-            password := Password,
-            database := Database
-        } =
-            Config,
-        Timeout = maps:get(timeout, Options, infinity),
-        Scheme = maps:get(scheme, Config, "http"),
-        SubPath = maps:get(sub_path, Config, ""),
-        Url = influxdb_uri:encode(#{
-            scheme => Scheme,
-            host => Host,
-            port => Port,
-            path => SubPath ++ "/write",
-            query =>
-                maps:fold(
-                    fun
-                        (precision, Value, Acc) ->
-                            maps:put(
-                                "precision",
-                                precision(Value),
-                                Acc
-                            );
-                        (retention_policy, Value, Acc) ->
-                            maps:put("rp", Value, Acc);
-                        (_Key, _Value, Acc) ->
-                            Acc
-                    end,
-                    #{"db" => Database},
-                    Options
-                )
-        }),
-        FinalBody =
-            lists:foldl(
-                fun({_Config, EncodedMeasurements, _Options}, BodyAcc) ->
-                    EncodedMeasurements ++ BodyAcc
-                end,
-                [],
-                Batch
-            ),
-        influxdb_http:post(
-            write,
-            Url,
-            Username,
-            Password,
-            "application/octet-stream",
-            FinalBody,
-            Timeout
+        %% A batch can mix writes meant for different databases (e.g. when callers
+        %% share the fallback pool), so send one request per database.
+        lists:foreach(
+            fun(DbBatch) -> post_batch(DbBatch) end,
+            group_batch_by_database(Batch)
         )
     end.
+
+%% Groups batch entries by the database in their config, keeping the original
+%% order of entries within each group.
+-spec group_batch_by_database([{map(), term(), map()}]) -> [[{map(), term(), map()}]].
+group_batch_by_database(Batch) ->
+    {Order, Groups} = lists:foldl(
+        fun({Config, _, _} = Entry, {OrderAcc, GroupAcc}) ->
+            Db = maps:get(database, Config, undefined),
+            case maps:find(Db, GroupAcc) of
+                {ok, Entries} -> {OrderAcc, GroupAcc#{Db := [Entry | Entries]}};
+                error -> {[Db | OrderAcc], GroupAcc#{Db => [Entry]}}
+            end
+        end,
+        {[], #{}},
+        Batch
+    ),
+    [lists:reverse(maps:get(Db, Groups)) || Db <- lists:reverse(Order)].
+
+post_batch(Batch) ->
+    {Config, _Measurement, Options} = hd(Batch),
+    #{
+        host := Host,
+        port := Port,
+        username := Username,
+        password := Password,
+        database := Database
+    } =
+        Config,
+    Timeout = maps:get(timeout, Options, infinity),
+    Scheme = maps:get(scheme, Config, "http"),
+    SubPath = maps:get(sub_path, Config, ""),
+    Url = influxdb_uri:encode(#{
+        scheme => Scheme,
+        host => Host,
+        port => Port,
+        path => SubPath ++ "/write",
+        query =>
+            maps:fold(
+                fun
+                    (precision, Value, Acc) ->
+                        maps:put(
+                            "precision",
+                            precision(Value),
+                            Acc
+                        );
+                    (retention_policy, Value, Acc) ->
+                        maps:put("rp", Value, Acc);
+                    (_Key, _Value, Acc) ->
+                        Acc
+                end,
+                #{"db" => Database},
+                Options
+            )
+    }),
+    FinalBody =
+        lists:foldl(
+            fun({_Config, EncodedMeasurements, _Options}, BodyAcc) ->
+                EncodedMeasurements ++ BodyAcc
+            end,
+            [],
+            Batch
+        ),
+    influxdb_http:post(
+        write,
+        Url,
+        Username,
+        Password,
+        "application/octet-stream",
+        FinalBody,
+        Timeout
+    ).
+
+-ifdef(TEST).
+
+-include_lib("eunit/include/eunit.hrl").
+
+group_batch_by_database_test_() ->
+    E = fun(Db, N) -> {#{database => Db}, N, #{}} end,
+    [
+        ?_assertEqual([], group_batch_by_database([])),
+        ?_assertEqual(
+            [[E("gmc", 1), E("gmc", 3)], [E("GreyOrange", 2)]],
+            group_batch_by_database([E("gmc", 1), E("GreyOrange", 2), E("gmc", 3)])
+        )
+    ].
+
+-endif.
